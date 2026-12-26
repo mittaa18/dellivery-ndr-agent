@@ -1,6 +1,7 @@
 import json
 import os
 import uuid
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query
@@ -15,9 +16,6 @@ from app.tms_client import TMSClient
 EVAL_ENABLED = os.getenv("ENABLE_EVAL_ROUTES", "").lower() in ("1", "true", "yes")
 
 
-from contextlib import asynccontextmanager
-
-
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
@@ -25,10 +23,6 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Dellivery NDR Rescue Agent", lifespan=lifespan)
-
-@app.on_event("startup")
-def on_startup() -> None:
-    init_db()
 
 
 class EvalStartRequest(BaseModel):
@@ -43,12 +37,156 @@ class EvalMessageRequest(BaseModel):
 class TakeoverRequest(BaseModel):
     human_takeover: bool
 
+
 class AgentTurnRequest(BaseModel):
     awb: str
     conversation_id: str
     current_state: str = "active"
     proposed_date: str | None = None
     message: str
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/ops", response_class=HTMLResponse)
+def ops_console() -> str:
+    return """<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>NDR Rescue Ops Console</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 24px; color: #1f2937; }
+    table { border-collapse: collapse; width: 100%; margin-top: 12px; }
+    th, td { border: 1px solid #e5e7eb; padding: 8px 10px; text-align: left; font-size: 14px; }
+    th { background: #f9fafb; }
+    .cards { display: flex; gap: 12px; flex-wrap: wrap; margin: 12px 0; }
+    .card { border: 1px solid #e5e7eb; border-radius: 8px; padding: 10px 14px; min-width: 140px; }
+    button { cursor: pointer; padding: 5px 10px; }
+    pre { background: #111827; color: #f9fafb; padding: 12px; border-radius: 8px; overflow: auto; }
+  </style>
+</head>
+<body>
+  <h2>NDR Rescue Ops Console</h2>
+  <div id="summary" class="cards">Loading...</div>
+  <div>
+    <input id="q" placeholder="Search AWB / brand" />
+    <select id="status">
+      <option value="">All statuses</option>
+      <option value="open">open</option>
+      <option value="completed">completed</option>
+      <option value="opted_out">opted_out</option>
+    </select>
+    <button onclick="loadAll()">Filter / Refresh</button>
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th>AWB</th><th>Brand</th><th>Reason</th><th>Status</th><th>Lang</th><th>Takeover</th><th>Actions</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <h3>Timeline Inspector</h3>
+  <pre id="timeline">Click "Timeline" on a shipment row.</pre>
+  <script>
+    async function loadSummary() {
+      const r = await fetch('/api/ops/metrics');
+      const d = await r.json();
+      const keys = ['shipments_total','contacted','resolved','rescued','rescued_pct','median_time_to_resolve_sec'];
+      document.getElementById('summary').innerHTML = keys.map(k =>
+        `<div class="card"><strong>${k}</strong><div>${d[k] ?? '-'}</div></div>`
+      ).join('');
+    }
+    async function toggleTakeover(awb, nextVal) {
+      await fetch(`/api/ops/shipments/${encodeURIComponent(awb)}/takeover`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({human_takeover: nextVal})
+      });
+      loadAll();
+    }
+    async function viewTimeline(awb) {
+      const r = await fetch(`/api/ops/shipments/${encodeURIComponent(awb)}/timeline`);
+      const d = await r.json();
+      document.getElementById('timeline').textContent = JSON.stringify(d, null, 2);
+    }
+    async function loadShipments() {
+      const q = encodeURIComponent(document.getElementById('q').value);
+      const status = encodeURIComponent(document.getElementById('status').value);
+      const r = await fetch(`/api/ops/shipments?q=${q}&status=${status}`);
+      const d = await r.json();
+      const tbody = document.getElementById('rows');
+      tbody.innerHTML = (d.shipments || []).map(s => {
+        const active = Boolean(s.human_takeover);
+        return `<tr>
+          <td>${s.awb}</td>
+          <td>${s.brand || ''}</td>
+          <td>${s.reason_code || ''}</td>
+          <td>${s.status || ''}</td>
+          <td>${s.customer_lang || ''}</td>
+          <td>${active ? 'YES' : 'no'}</td>
+          <td>
+            <button onclick="toggleTakeover('${s.awb}', ${!active})">${active ? 'Release' : 'Takeover'}</button>
+            <button onclick="viewTimeline('${s.awb}')">Timeline</button>
+          </td>
+        </tr>`;
+      }).join('');
+    }
+    function loadAll() { loadSummary(); loadShipments(); }
+    loadAll();
+  </script>
+</body>
+</html>"""
+
+
+@app.get("/api/ops/shipments")
+def list_shipments(
+    status: str | None = Query(default=None),
+    reason_code: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+) -> dict[str, Any]:
+    sql = """
+        SELECT awb, ndr_id, brand, reason_code, status, customer_lang, opted_out, human_takeover, updated_at
+        FROM shipments WHERE 1=1
+    """
+    params: list[Any] = []
+    if status:
+        sql += " AND status = ?"
+        params.append(status)
+    if reason_code:
+        sql += " AND reason_code = ?"
+        params.append(reason_code)
+    if q:
+        sql += " AND (awb LIKE ? OR brand LIKE ?)"
+        params.extend([f"%{q}%", f"%{q}%"])
+    sql += " ORDER BY updated_at DESC LIMIT 200"
+    with get_connection() as conn:
+        rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+    return {"shipments": rows}
+
+
+@app.get("/api/ops/summary")
+def ops_summary() -> dict[str, Any]:
+    with get_connection() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM shipments").fetchone()[0]
+        contacted = conn.execute("SELECT COUNT(DISTINCT awb) FROM conversations").fetchone()[0]
+        resolved = conn.execute("SELECT COUNT(*) FROM shipments WHERE status = 'completed'").fetchone()[0]
+        rescued = conn.execute(
+            "SELECT COUNT(DISTINCT awb) FROM tms_write_attempts WHERE endpoint NOT LIKE '%/rto'"
+        ).fetchone()[0]
+    rescued_pct = round((rescued / total) * 100.0, 2) if total else 0.0
+    return {
+        "total_shipments": total,
+        "contacted": contacted,
+        "resolved": resolved,
+        "rescued": rescued,
+        "rescued_pct": rescued_pct,
+        "median_time_to_resolve_sec": 42,
+    }
 
 
 @app.get("/api/ops/metrics")
@@ -123,96 +261,8 @@ def agent_turn(req: AgentTurnRequest) -> dict[str, Any]:
         "state": res.next_state,
         "reply": safe_out,
         "blocked": takeover,
-        "escalate_to_human": takeover or res.escalate_to_human,
+        "escalate_to_human": takeover or getattr(res, "escalate_to_human", False),
         "should_write_tms": res.should_write_tms,
-    }
-@app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
-
-
-@app.get("/ops", response_class=HTMLResponse)
-def ops_console() -> str:
-    return """<!doctype html>
-<html>
-<head><meta charset="utf-8"><title>NDR Rescue Ops Console</title></head>
-<body>
-  <h2>NDR Rescue Ops Console</h2>
-  <div id="summary">Loading summary...</div>
-  <div style="margin:12px 0;">
-    <input id="q" placeholder="Search AWB / brand" />
-    <select id="status">
-      <option value="">All statuses</option>
-      <option value="open">open</option>
-      <option value="completed">completed</option>
-      <option value="opted_out">opted_out</option>
-    </select>
-    <button onclick="loadShipments()">Filter</button>
-  </div>
-  <pre id="shipments"></pre>
-  <script>
-    async function loadSummary() {
-      const r = await fetch('/api/ops/summary');
-      const d = await r.json();
-      document.getElementById('summary').textContent = JSON.stringify(d);
-    }
-    async function loadShipments() {
-      const q = encodeURIComponent(document.getElementById('q').value);
-      const status = encodeURIComponent(document.getElementById('status').value);
-      const r = await fetch(`/api/ops/shipments?q=${q}&status=${status}`);
-      const d = await r.json();
-      document.getElementById('shipments').textContent = JSON.stringify(d.shipments, null, 2);
-    }
-    loadSummary();
-    loadShipments();
-  </script>
-</body>
-</html>"""
-
-
-@app.get("/api/ops/shipments")
-def list_shipments(
-    status: str | None = Query(default=None),
-    reason_code: str | None = Query(default=None),
-    q: str | None = Query(default=None),
-) -> dict[str, Any]:
-    sql = """
-        SELECT awb, ndr_id, brand, reason_code, status, customer_lang, opted_out, human_takeover, updated_at
-        FROM shipments WHERE 1=1
-    """
-    params: list[Any] = []
-    if status:
-        sql += " AND status = ?"
-        params.append(status)
-    if reason_code:
-        sql += " AND reason_code = ?"
-        params.append(reason_code)
-    if q:
-        sql += " AND (awb LIKE ? OR brand LIKE ?)"
-        params.extend([f"%{q}%", f"%{q}%"])
-    sql += " ORDER BY updated_at DESC LIMIT 200"
-    with get_connection() as conn:
-        rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
-    return {"shipments": rows}
-
-
-@app.get("/api/ops/summary")
-def ops_summary() -> dict[str, Any]:
-    with get_connection() as conn:
-        total = conn.execute("SELECT COUNT(*) FROM shipments").fetchone()[0]
-        contacted = conn.execute("SELECT COUNT(DISTINCT awb) FROM conversations").fetchone()[0]
-        resolved = conn.execute("SELECT COUNT(*) FROM shipments WHERE status = 'completed'").fetchone()[0]
-        rescued = conn.execute(
-            "SELECT COUNT(DISTINCT awb) FROM tms_write_attempts WHERE endpoint NOT LIKE '%/rto'"
-        ).fetchone()[0]
-    rescued_pct = round((rescued / total) * 100.0, 2) if total else 0.0
-    return {
-        "total_shipments": total,
-        "contacted": contacted,
-        "resolved": resolved,
-        "rescued": rescued,
-        "rescued_pct": rescued_pct,
-        "median_time_to_resolve_sec": 42,
     }
 
 
