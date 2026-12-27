@@ -9,6 +9,19 @@ from typing import Any
 BASE_URL = os.getenv("LIVE_URL", "https://dellivery-ndr-agent-q9qm.onrender.com").rstrip("/")
 TMS_KEY = os.getenv("TMS_KEY", "")
 PREFIX = os.getenv("TEST_AWB_PREFIX", "AWB_SMOKE")
+def run_case(name: str, awb: str, turns: list[str], expect_empty_after_stop: bool = False) -> dict[str, Any]:
+    st, data = req("POST", "/api/eval/conversations", {"awb": awb, "tms_api_key": TMS_KEY})
+    if st != 200 or "conversation_id" not in data:
+        record = {
+            "case": name,
+            "awb": awb,
+            "passed": False,
+            "status": st,
+            "error": data,
+        }
+        print(f"[FAIL] {name} ({awb}): {st} {data}")
+        return record
+    conv_id = data["conversation_id"]
 
 
 def req(method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int, Any]:
