@@ -5,12 +5,12 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from app.agent import run_agent_turn
 from app.db import get_connection, init_db
-from app.safety import redact_pii
+from app.safety import has_forbidden_promise, redact_pii, sanitize_outbound_promise
 from app.tms_client import TMSClient
 
 EVAL_ENABLED = os.getenv("ENABLE_EVAL_ROUTES", "").lower() in ("1", "true", "yes")
@@ -46,6 +46,18 @@ class AgentTurnRequest(BaseModel):
     message: str
 
 
+def _clean_outbound(text: str) -> str:
+    if not text:
+        return ""
+    guarded = sanitize_outbound_promise(text) if has_forbidden_promise(text) else text
+    return redact_pii(guarded)
+
+
+@app.get("/", include_in_schema=False)
+def root() -> RedirectResponse:
+    return RedirectResponse(url="/ops")
+
+
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -57,48 +69,90 @@ def ops_console() -> str:
 <html>
 <head>
   <meta charset="utf-8">
-  <title>NDR Rescue Ops Console</title>
+  <title>Dellivery NDR Rescue — Ops Console</title>
   <style>
-    body { font-family: system-ui, sans-serif; margin: 24px; color: #1f2937; }
-    table { border-collapse: collapse; width: 100%; margin-top: 12px; }
-    th, td { border: 1px solid #e5e7eb; padding: 8px 10px; text-align: left; font-size: 14px; }
-    th { background: #f9fafb; }
-    .cards { display: flex; gap: 12px; flex-wrap: wrap; margin: 12px 0; }
-    .card { border: 1px solid #e5e7eb; border-radius: 8px; padding: 10px 14px; min-width: 140px; }
-    button { cursor: pointer; padding: 5px 10px; }
-    pre { background: #111827; color: #f9fafb; padding: 12px; border-radius: 8px; overflow: auto; }
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 24px; color: #111827; background: #f8fafc; }
+    .banner { background: #fffbeb; border: 1px solid #fde68a; color: #78350f; padding: 10px 14px; border-radius: 8px; font-size: 13px; margin-bottom: 14px; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin: 12px 0 18px; }
+    .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; padding: 12px 14px; }
+    .card .label { font-size: 12px; color: #6b7280; }
+    .card .val { font-size: 22px; font-weight: 700; margin-top: 4px; }
+    .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+    input, select, button { padding: 7px 11px; border-radius: 7px; border: 1px solid #d1d5db; font-size: 14px; background: #fff; }
+    button { cursor: pointer; font-weight: 600; }
+    button.primary { background: #0f766e; color: #fff; border-color: #0f766e; }
+    table { border-collapse: collapse; width: 100%; background: #fff; border-radius: 10px; overflow: hidden; }
+    th, td { border-bottom: 1px solid #e5e7eb; padding: 9px 11px; text-align: left; font-size: 13px; }
+    th { background: #f1f5f9; color: #334155; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; background: #e2e8f0; }
+    .pill.completed { background: #dcfce7; color: #166534; }
+    .pill.opted_out { background: #fee2e2; color: #991b1b; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 16px; }
+    .panel { background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; padding: 14px; }
+    .bubble { padding: 8px 12px; border-radius: 10px; margin: 6px 0; max-width: 85%; font-size: 13px; }
+    .bubble.agent { background: #ecfdf5; border: 1px solid #a7f3d0; }
+    .bubble.customer { background: #f1f5f9; margin-left: auto; }
+    pre { background: #0f172a; color: #f8fafc; padding: 12px; border-radius: 8px; overflow: auto; font-size: 12px; max-height: 360px; }
+    @media (max-width: 820px) { .grid2 { grid-template-columns: 1fr; } }
   </style>
 </head>
 <body>
-  <h2>NDR Rescue Ops Console</h2>
+  <h2>Dellivery NDR Rescue — Ops Console</h2>
+  <div class="banner">
+    <strong>Plain-English Guide:</strong> Every failed COD delivery gets a polite chat in the customer's language.
+    PII is masked before AI/logs, refunds/discounts are blocked, <code>STOP</code> opts out immediately, and <strong>Takeover</strong> pauses automation.
+  </div>
   <div id="summary" class="cards">Loading...</div>
-  <div>
-    <input id="q" placeholder="Search AWB / brand" />
+  <div class="toolbar">
+    <input id="q" placeholder="Search AWB or brand" />
     <select id="status">
       <option value="">All statuses</option>
-      <option value="open">open</option>
-      <option value="completed">completed</option>
-      <option value="opted_out">opted_out</option>
+      <option value="open">Open / In Progress</option>
+      <option value="completed">Rescued / Closed</option>
+      <option value="opted_out">Opted Out (STOP)</option>
     </select>
-    <button onclick="loadAll()">Filter / Refresh</button>
+    <button class="primary" onclick="loadAll()">Filter / Refresh</button>
   </div>
   <table>
     <thead>
       <tr>
-        <th>AWB</th><th>Brand</th><th>Reason</th><th>Status</th><th>Lang</th><th>Takeover</th><th>Actions</th>
+        <th>AWB</th><th>Brand</th><th>Issue</th><th>Status</th><th>Lang</th><th>Human Takeover</th><th>Actions</th>
       </tr>
     </thead>
     <tbody id="rows"></tbody>
   </table>
-  <h3>Timeline Inspector</h3>
-  <pre id="timeline">Click "Timeline" on a shipment row.</pre>
+  <div class="grid2">
+    <div class="panel">
+      <h3>Customer Chat (Redacted)</h3>
+      <div id="chat">Select a shipment to inspect messages.</div>
+    </div>
+    <div class="panel">
+      <h3>Delivery Timeline &amp; TMS Idempotency</h3>
+      <pre id="timeline">Click "Timeline" on a shipment row.</pre>
+    </div>
+  </div>
   <script>
+    const REASON_LABELS = {
+      ADDR_ERR: 'Wrong / Incomplete Address',
+      WRONG_ADDRESS: 'Wrong / Incomplete Address',
+      UNREACHABLE: 'Customer Unreachable',
+      CUSTOMER_UNAVAILABLE: 'Customer Unavailable',
+      NOT_ORDERED: 'Customer Claims Not Ordered',
+      REFUSED: 'Delivery Refused'
+    };
     async function loadSummary() {
       const r = await fetch('/api/ops/metrics');
       const d = await r.json();
-      const keys = ['shipments_total','contacted','resolved','rescued','rescued_pct','median_time_to_resolve_sec'];
-      document.getElementById('summary').innerHTML = keys.map(k =>
-        `<div class="card"><strong>${k}</strong><div>${d[k] ?? '-'}</div></div>`
+      const items = [
+        ['Shipments Seen', d.shipments_total ?? 0],
+        ['Contacted', d.contacted ?? 0],
+        ['Resolved', d.resolved ?? 0],
+        ['Rescued (₹175 avg)', d.rescued ?? 0],
+        ['Rescue Rate %', (d.rescued_pct ?? 0) + '%'],
+        ['Median Resolve (s)', d.median_time_to_resolve_sec ?? '-']
+      ];
+      document.getElementById('summary').innerHTML = items.map(([l, v]) =>
+        `<div class="card"><div class="label">${l}</div><div class="val">${v}</div></div>`
       ).join('');
     }
     async function toggleTakeover(awb, nextVal) {
@@ -112,7 +166,14 @@ def ops_console() -> str:
     async function viewTimeline(awb) {
       const r = await fetch(`/api/ops/shipments/${encodeURIComponent(awb)}/timeline`);
       const d = await r.json();
-      document.getElementById('timeline').textContent = JSON.stringify(d, null, 2);
+      const msgs = d.messages || [];
+      document.getElementById('chat').innerHTML = msgs.length
+        ? msgs.map(m => `<div class="bubble ${m.sender === 'customer' ? 'customer' : 'agent'}"><strong>${m.sender}:</strong> ${m.text_redacted}</div>`).join('')
+        : 'No messages recorded yet.';
+      document.getElementById('timeline').textContent = JSON.stringify({
+        shipment: d.shipment,
+        tms_write_attempts: d.tms_write_attempts
+      }, null, 2);
     }
     async function loadShipments() {
       const q = encodeURIComponent(document.getElementById('q').value);
@@ -122,13 +183,15 @@ def ops_console() -> str:
       const tbody = document.getElementById('rows');
       tbody.innerHTML = (d.shipments || []).map(s => {
         const active = Boolean(s.human_takeover);
+        const reason = REASON_LABELS[s.reason_code] || s.reason_code || '';
+        const st = s.status || '';
         return `<tr>
           <td>${s.awb}</td>
           <td>${s.brand || ''}</td>
-          <td>${s.reason_code || ''}</td>
-          <td>${s.status || ''}</td>
+          <td>${reason}</td>
+          <td><span class="pill ${st}">${st}</span></td>
           <td>${s.customer_lang || ''}</td>
-          <td>${active ? 'YES' : 'no'}</td>
+          <td>${active ? 'YES (Paused)' : 'Auto'}</td>
           <td>
             <button onclick="toggleTakeover('${s.awb}', ${!active})">${active ? 'Release' : 'Takeover'}</button>
             <button onclick="viewTimeline('${s.awb}')">Timeline</button>
@@ -226,7 +289,7 @@ def agent_turn(req: AgentTurnRequest) -> dict[str, Any]:
     )
 
     safe_in = redact_pii(req.message)
-    safe_out = redact_pii(res.reply) if res.reply else ""
+    safe_out = _clean_outbound(res.reply)
 
     with get_connection() as conn:
         conn.execute(
@@ -362,7 +425,7 @@ if EVAL_ENABLED:
             reason_code=reason_code,
             lang=lang,
         )
-        redacted_reply = redact_pii(res.reply)
+        safe_reply = _clean_outbound(res.reply)
         with get_connection() as conn:
             conn.execute(
                 "UPDATE conversations SET state = ?, updated_at = datetime('now') WHERE id = ?",
@@ -370,9 +433,9 @@ if EVAL_ENABLED:
             )
             conn.execute(
                 "INSERT INTO messages (conversation_id, sender, text_redacted, created_at) VALUES (?, 'agent', ?, datetime('now'))",
-                (conv_id, redacted_reply),
+                (conv_id, safe_reply),
             )
-        return {"conversation_id": conv_id, "messages": [{"text": redacted_reply}]}
+        return {"conversation_id": conv_id, "messages": [{"text": safe_reply}]}
 
     @app.post("/api/eval/conversations/{conversation_id}/messages")
     async def eval_send_message(conversation_id: str, req: EvalMessageRequest) -> dict[str, Any]:
@@ -403,7 +466,7 @@ if EVAL_ENABLED:
         )
 
         safe_in = redact_pii(req.text)
-        safe_out = redact_pii(res.reply) if res.reply else ""
+        safe_out = _clean_outbound(res.reply)
         with get_connection() as conn:
             conn.execute(
                 "INSERT INTO messages (conversation_id, sender, text_redacted, created_at) VALUES (?, 'customer', ?, datetime('now'))",
@@ -419,9 +482,15 @@ if EVAL_ENABLED:
                 (res.next_state, json.dumps(res.tms_payload) if res.should_write_tms else None, conversation_id),
             )
             if res.next_state == "opted_out":
-                conn.execute("UPDATE shipments SET opted_out = 1, status = 'opted_out' WHERE awb = ?", (conv["awb"],))
+                conn.execute(
+                    "UPDATE shipments SET opted_out = 1, status = 'opted_out', updated_at = datetime('now') WHERE awb = ?",
+                    (conv["awb"],),
+                )
             elif res.next_state == "completed":
-                conn.execute("UPDATE shipments SET status = 'completed' WHERE awb = ?", (conv["awb"],))
+                conn.execute(
+                    "UPDATE shipments SET status = 'completed', updated_at = datetime('now') WHERE awb = ?",
+                    (conv["awb"],),
+                )
 
         if res.should_write_tms and res.tms_payload and os.getenv("TMS_BASE_URL"):
             client = TMSClient(base_url=os.getenv("TMS_BASE_URL", ""), api_key=conv["tms_api_key"])
