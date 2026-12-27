@@ -23,7 +23,11 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Dellivery NDR Rescue Agent", lifespan=lifespan)
+from fastapi.responses import FileResponse
 
+@app.get("/overview", include_in_schema=False)
+def overview_page() -> FileResponse:
+    return FileResponse("static/overview.html")
 
 class EvalStartRequest(BaseModel):
     awb: str

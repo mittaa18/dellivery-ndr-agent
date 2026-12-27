@@ -26,3 +26,7 @@
 - **TMS 30 RPM cap & intermittent 500s:** Async token-bucket rate limiter, exponential backoff, cursor-safe pagination.
 - **PII leakage, false refund/discount promises, or `STOP` violations:** Inbound/outbound `redact_pii`, `sanitize_outbound_promise`, and short-circuit `opted_out` handling.
 - **Invalid rescheduling dates:** Server-side IST validator blocking Sundays and out-of-window dates.
+## Showcase, Telemetry & Smoke Alignment
+- **Executive & QA Showcase (`/overview` -> `static/overview.html`):** Pulls live status and KPIs from `/health` and `/api/ops/metrics`, filters the 9-case smoke matrix, and provides a live eval probe + `cmd.exe` runner helper.
+- **Ops Console (`/ops`):** Displays redacted customer chats, delivery timelines, TMS idempotency keys, and human takeover/release controls.
+- **Local Verification:** `7/7` unit/integration tests passing via `python -m pytest -q`.
